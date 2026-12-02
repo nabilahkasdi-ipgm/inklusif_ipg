@@ -109,6 +109,7 @@
 
                 <!-- Pautan Bengkel KPM, Kemajuan & Menu Mudah Alih -->
                 <div class="flex items-center gap-2 sm:gap-2.5">
+                    <div id="pp-header-slot" class="flex items-center gap-2"></div>
                     <a href="https://sites.google.com/moe.gov.my/bengkelpink2026/home/pengenalan" target="_blank" rel="noopener noreferrer" class="hidden xl:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-ipg-gold/60 text-ipg-navy dark:text-ipg-gold hover:bg-ipg-gold/20 text-xs font-bold transition">
                         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>
                         Bengkel KPM 2026
@@ -130,6 +131,7 @@
             </div>
         </div>
     </header>
+    <div id="pp-banner" class="hidden bg-amber-100 dark:bg-amber-900/40 border-b border-amber-200 dark:border-amber-800"></div>
 
     <!-- Laci Navigasi Mudah Alih (Mobile Drawer) -->
     <div id="mobile-drawer" class="hidden fixed inset-0 z-50 lg:hidden">
@@ -4001,8 +4003,31 @@ Ahli Prasidang: PK1 (Pengerusi), PKPK/PPKILD, Pelaksana RPI,
                 let qIndex = 0;
                 let score = 0;
 
+                // Antara muka untuk modul Ujian Pra & Pasca
+                window.__inklusif = {
+                    quizQuestions,
+                    trackableIds: subpages.filter(p => p.trackable && p.id !== 'latihan').map(p => p.id),
+                    getCompleted: () => Array.from(completedPages),
+                    rerenderQuiz: () => { quizSet = buildQuizSet(); qIndex = 0; score = 0; renderQuiz(); },
+                    navigateToPage
+                };
+
                 function renderQuiz() {
                     if (!quizContainer) return;
+
+                    // Kuiz Pengukuhan berkongsi soalan dengan Ujian Pra & Pasca: dibuka selepas Ujian Pasca dihantar
+                    if (window.PrePost && !window.PrePost.practiceUnlocked()) {
+                        quizContainer.innerHTML = `
+                            <div class="text-center py-6">
+                                <div class="text-4xl mb-3">🔒</div>
+                                <h3 class="text-lg font-extrabold text-ipg-navy dark:text-white">Kuiz Pengukuhan dibuka selepas Ujian Pasca</h3>
+                                <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 max-w-md mx-auto">Kuiz ini menggunakan soalan yang sama dengan Ujian Pra dan Pasca. Untuk memastikan Ujian Pasca mengukur perkembangan anda dengan adil, kuiz ini dibuka selepas Ujian Pasca dihantar.</p>
+                                <button type="button" id="btn-quiz-open-post" class="mt-5 px-5 py-2.5 bg-ipg-gold hover:bg-yellow-400 text-ipg-navy font-bold rounded-xl text-sm shadow-md transition">Semak status Ujian Pasca</button>
+                            </div>`;
+                        const b = document.getElementById('btn-quiz-open-post');
+                        if (b) b.addEventListener('click', () => window.PrePost.openPost());
+                        return;
+                    }
 
                     if (qIndex >= quizSet.length) {
                         const pct = Math.round((score / quizSet.length) * 100);
@@ -4819,6 +4844,573 @@ Ahli Prasidang: PK1 (Pengerusi), PKPK/PPKILD, Pelaksana RPI,
                 console.error('Ralat memulakan Portal Inklusif IPG:', error);
             }
         });
+    </script>
+    <!-- =========================================================
+         UJIAN PRA & PASCA (LOG MASUK WAJIB)
+         ========================================================= -->
+    <div id="pp-overlay" class="hidden fixed inset-0 z-[70] bg-slate-900/85 backdrop-blur-sm overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="pp-title">
+        <div class="min-h-full flex items-start sm:items-center justify-center p-3 sm:p-6">
+            <div id="pp-card" class="w-full max-w-2xl bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-700 p-5 sm:p-8"></div>
+        </div>
+    </div>
+    <script>
+    (function () {
+        /* ---------------------------------------------------------
+         * TETAPAN: tampal URL Web App Google Apps Script di bawah.
+         * Jika dibiarkan kosong, portal berjalan dalam "mod tempatan":
+         * rekod hanya disimpan dalam pelayar peranti ini (untuk ujian).
+         * --------------------------------------------------------- */
+        const PREPOST_API_URL = 'https://script.google.com/macros/s/AKfycbx8DQbUk7t9AREYKsA-WFh5vUmgSxmxx9X93TM8V2AWwwdXKwd5wgunYq1Y5P07hrQRQA/exec';
+
+        const SESSION_KEY = 'inklusif_ipg_pp_session_v1';
+        const LOCALDB_KEY = 'inklusif_ipg_pp_localdb_v1';
+        const DRAFT_KEY = 'inklusif_ipg_pp_draft_v1';
+        const LOCAL_MODE = !PREPOST_API_URL;
+
+        let session = null;   // { kod, pin }
+        let status = null;    // { nama, kumpulan, pre, post, postOpen }
+        let running = null;   // { type, questions, answers, start }
+        let busy = false;
+
+        const $ = (id) => document.getElementById(id);
+        const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const store = {
+            get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } },
+            set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* abaikan */ } },
+            del(k) { try { localStorage.removeItem(k); } catch (e) { /* abaikan */ } }
+        };
+        function shuffle(arr) {
+            const a = arr.slice();
+            for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+            return a;
+        }
+        const pct = (p) => Math.round(Number(p || 0) * 100) + '%';
+
+        /* ---------------- Kemajuan modul ---------------- */
+        function moduleProgress() {
+            const I = window.__inklusif || {};
+            const ids = I.trackableIds || [];
+            const done = new Set(I.getCompleted ? I.getCompleted() : []);
+            const n = ids.filter(id => done.has(id)).length;
+            return { done: n, total: ids.length, all: ids.length > 0 && n === ids.length };
+        }
+        function postAvailable() {
+            return !!(status && status.pre && status.pre.done && !(status.post && status.post.done) && (status.postOpen || moduleProgress().all));
+        }
+
+        /* ---------------- Lapisan API ---------------- */
+        async function api(action, payload) {
+            if (LOCAL_MODE) return localApi(action, payload);
+            const res = await fetch(PREPOST_API_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify(Object.assign({ action }, payload))
+            });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+        }
+
+        // Mod tempatan: logik sama seperti Apps Script, disimpan dalam pelayar ini
+        function localApi(action, p) {
+            const db = store.get(LOCALDB_KEY) || { peserta: {}, respons: [] };
+            const save = () => store.set(LOCALDB_KEY, db);
+            const kod = String(p.kod || '').trim().toUpperCase();
+            const pin = String(p.pin || '').trim();
+            const qq = (window.__inklusif && window.__inklusif.quizQuestions) || [];
+            const bank = qq.map((x, i) => ({ id: i + 1, q: x.q, options: x.options, betul: x.options[x.ans], rasional: x.rationale }));
+            const st = () => {
+                const s = { pre: { done: false }, post: { done: false } };
+                db.respons.filter(r => r.kod === kod).forEach(r => { s[r.jenis === 'Pra' ? 'pre' : 'post'] = { done: true, skor: r.skor, jumlah: r.jumlah, peratus: r.peratus }; });
+                return s;
+            };
+            const authed = () => db.peserta[kod] && db.peserta[kod].pin === pin;
+            if (action === 'register') {
+                if (db.peserta[kod]) return { ok: false, code: 'TAKEN', error: 'Kod Peserta ini telah digunakan. Sila cipta kod lain, atau pilih "Log Masuk" jika ini kod anda.' };
+                const e1 = semakKod(kod) || semakPin(pin, kod); if (e1) return { ok: false, code: 'BAD_INPUT', error: e1 };
+                if (String(p.nama || '').trim().length < 3) return { ok: false, code: 'BAD_INPUT', error: 'Sila isi nama penuh.' };
+                db.peserta[kod] = { nama: String(p.nama).trim(), kumpulan: String(p.kumpulan || '').trim(), pin };
+                save();
+                const s0 = st();
+                return { ok: true, status: 'OK', kod, nama: db.peserta[kod].nama, kumpulan: db.peserta[kod].kumpulan, pre: s0.pre, post: s0.post, postOpen: false };
+            }
+            if (action === 'login') {
+                const u = db.peserta[kod];
+                if (!u) return { ok: false, code: 'NOT_FOUND', error: 'Kod Peserta tidak dijumpai. Jika ini kali pertama anda, pilih "Daftar".' };
+                if (u.pin !== pin) return { ok: false, code: 'BAD_PIN', error: 'PIN tidak tepat.' };
+                const s = st();
+                return { ok: true, status: 'OK', kod, nama: u.nama, kumpulan: u.kumpulan, pre: s.pre, post: s.post, postOpen: false };
+            }
+            if (!authed()) return { ok: false, code: 'AUTH', error: 'Sesi tidak sah. Sila log masuk semula.' };
+            const type = p.type === 'Pasca' ? 'Pasca' : 'Pra';
+            const s = st();
+            if (action === 'getTest') {
+                if (type === 'Pra' && s.pre.done) return { ok: false, code: 'ALREADY', error: 'Ujian pra telah dijawab.' };
+                if (type === 'Pasca' && (!s.pre.done || s.post.done || !p.allModulesDone)) return { ok: false, code: 'LOCKED', error: 'Ujian pasca belum dibuka.' };
+                return { ok: true, type, questions: bank.map(b => ({ id: b.id, q: b.q, options: b.options })) };
+            }
+            if (action === 'submit') {
+                if ((type === 'Pra' && s.pre.done) || (type === 'Pasca' && (s.post.done || !s.pre.done))) return { ok: false, code: 'ALREADY', error: 'Ujian ini telah dijawab.' };
+                let skor = 0; const review = [];
+                bank.forEach(b => { const pilih = p.answers[b.id] || ''; const ok = pilih === b.betul; if (ok) skor++; review.push({ q: b.q, pilihan: pilih, betul: b.betul, tepat: ok, rasional: b.rasional }); });
+                const jumlah = bank.length, peratus = jumlah ? Math.round(skor / jumlah * 1000) / 1000 : 0;
+                db.respons.push({ kod, jenis: type, skor, jumlah, peratus, masa: new Date().toISOString() });
+                save();
+                const out = { ok: true, type, skor, jumlah, peratus };
+                if (type === 'Pasca') { out.pre = s.pre; out.review = review; }
+                return out;
+            }
+            return { ok: false, code: 'BAD_INPUT', error: 'Tindakan tidak dikenali.' };
+        }
+
+        /* ---------------- Paparan ---------------- */
+        const btnPrimary = 'px-5 py-2.5 rounded-xl bg-ipg-navy hover:bg-ipg-blue text-white font-bold text-sm transition disabled:opacity-50 disabled:cursor-not-allowed';
+        const btnGhost = 'px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 font-semibold text-sm hover:bg-slate-100 dark:hover:bg-slate-800 transition';
+        const inputCls = 'mt-1 w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-slate-900 dark:text-slate-100 text-sm focus:outline-none focus:ring-2 focus:ring-ipg-gold';
+
+        function openOverlay(html) {
+            $('pp-card').innerHTML = html;
+            $('pp-overlay').classList.remove('hidden');
+            document.body.style.overflow = 'hidden';
+            $('pp-overlay').scrollTop = 0;
+        }
+        function closeOverlay() {
+            $('pp-overlay').classList.add('hidden');
+            document.body.style.overflow = '';
+        }
+        function brandHead(sub) {
+            return `<div class="flex items-center gap-3 mb-5">
+                <div class="w-11 h-11 rounded-xl bg-gradient-to-br from-ipg-navy to-blue-700 flex items-center justify-center text-ipg-gold font-extrabold ring-2 ring-ipg-gold/60">IPG</div>
+                <div><div id="pp-title" class="font-extrabold text-ipg-navy dark:text-white text-lg leading-tight">${esc(sub)}</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400">Portal Rujukan Pendidikan Inklusif • Bengkel PInK 2026</div></div></div>`;
+        }
+        const localNote = () => LOCAL_MODE ? `<p class="mt-4 text-[11px] leading-relaxed px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">Mod tempatan: rekod disimpan dalam pelayar peranti ini sahaja. Untuk mengumpul keputusan semua peserta dalam Google Sheet, masukkan URL Web App dalam tetapan portal.</p>` : '';
+        const errBox = (msg) => msg ? `<div class="mb-4 px-3 py-2 rounded-lg bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-200 text-sm border border-rose-200 dark:border-rose-800" role="alert">${esc(msg)}</div>` : '';
+
+        function showLoading(msg) {
+            openOverlay(`${brandHead('Ujian Pra & Pasca')}<div class="flex items-center gap-3 py-6 text-sm text-slate-600 dark:text-slate-300"><span class="inline-block w-5 h-5 rounded-full border-2 border-ipg-gold border-t-transparent animate-spin"></span>${esc(msg || 'Sedang memuatkan…')}</div>`);
+        }
+
+        /* ---------------- Syarat Kod Peserta & PIN (selari dengan Apps Script) ---------------- */
+        function semakKod(kod) {
+            if (kod.length < 6 || kod.length > 12) return 'Kod Peserta mesti 6 hingga 12 aksara.';
+            if (!/^[A-Z0-9]+$/.test(kod)) return 'Kod Peserta hanya boleh mengandungi huruf dan nombor (tiada ruang atau simbol).';
+            if ((kod.match(/[A-Z]/g) || []).length < 2) return 'Kod Peserta mesti mengandungi sekurang-kurangnya 2 huruf.';
+            if ((kod.match(/[0-9]/g) || []).length < 2) return 'Kod Peserta mesti mengandungi sekurang-kurangnya 2 nombor.';
+            return '';
+        }
+        function pinChecks(pin, kod) {
+            const six = /^\d{6}$/.test(pin);
+            const uniq = new Set(pin.split('')).size >= 3;
+            let naik = six, turun = six;
+            for (let j = 1; j < pin.length; j++) {
+                const d = Number(pin[j]) - Number(pin[j - 1]);
+                if (d !== 1 && d !== -9) naik = false;
+                if (d !== -1 && d !== 9) turun = false;
+            }
+            const dk = String(kod || '').replace(/[^0-9]/g, '');
+            return { six, uniq: six && uniq, seq: six && !(naik || turun), kod: six && !(dk && dk.indexOf(pin) > -1) };
+        }
+        function semakPin(pin, kod) {
+            const c = pinChecks(pin, kod);
+            if (!c.six) return 'PIN mesti tepat 6 digit nombor.';
+            if (!c.uniq) return 'PIN mesti mengandungi sekurang-kurangnya 3 digit yang berbeza (cth. bukan 111111 atau 121212).';
+            if (!c.seq) return 'PIN tidak boleh berturutan (cth. 123456 atau 654321).';
+            if (!c.kod) return 'PIN tidak boleh sama dengan nombor dalam Kod Peserta.';
+            return '';
+        }
+        function kodChecks(kod) {
+            return {
+                len: kod.length >= 6 && kod.length <= 12,
+                chars: kod.length > 0 && /^[A-Z0-9]+$/.test(kod),
+                huruf: (kod.match(/[A-Z]/g) || []).length >= 2,
+                nombor: (kod.match(/[0-9]/g) || []).length >= 2
+            };
+        }
+        const rule = (ok, text) => `<li class="flex items-start gap-1.5 ${ok ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500 dark:text-slate-400'}"><span class="font-bold w-3 shrink-0">${ok ? '✓' : '•'}</span><span>${text}</span></li>`;
+
+        function showLogin(opts) {
+            opts = opts || {};
+            const mode = opts.mode === 'daftar' ? 'daftar' : 'masuk';
+            const tabCls = (on) => `flex-1 px-3 py-2 rounded-lg text-sm font-bold transition ${on ? 'bg-white dark:bg-slate-700 text-ipg-navy dark:text-white shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:text-ipg-navy'}`;
+            const daftar = mode === 'daftar';
+            openOverlay(`${brandHead(daftar ? 'Daftar Peserta (Kali Pertama)' : 'Log Masuk Peserta')}
+                <div class="flex gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 mb-4" role="tablist">
+                    <button type="button" id="pp-tab-masuk" role="tab" aria-selected="${!daftar}" class="${tabCls(!daftar)}">Log Masuk</button>
+                    <button type="button" id="pp-tab-daftar" role="tab" aria-selected="${daftar}" class="${tabCls(daftar)}">Daftar (kali pertama)</button>
+                </div>
+                ${errBox(opts.error)}
+                <p class="text-sm text-slate-600 dark:text-slate-300 mb-4">${daftar
+                    ? 'Cipta Kod Peserta dan PIN anda sendiri. Selepas mendaftar, anda akan menjawab <strong>Ujian Pra</strong> sebelum modul dibuka. Simpan kod dan PIN anda kerana kedua-duanya diperlukan untuk <strong>Ujian Pasca</strong>.'
+                    : 'Log masuk diwajibkan. Setiap ujian hanya boleh dijawab sekali. Peserta baharu, sila pilih <strong>Daftar</strong>.'}</p>
+                <form id="pp-login-form" class="space-y-3" novalidate>
+                    <label class="block text-xs font-bold text-slate-700 dark:text-slate-200">Kod Peserta
+                        <input id="pp-kod" autocomplete="username" maxlength="12" class="${inputCls} uppercase" placeholder="${daftar ? 'cth: SITI2468' : 'Kod Peserta anda'}" value="${esc(opts.kod || '')}">
+                    </label>
+                    ${daftar ? `<ul id="pp-kod-rules" class="text-[11px] space-y-0.5 -mt-1 pl-1"></ul>
+                    <label class="block text-xs font-bold text-slate-700 dark:text-slate-200">Nama penuh
+                        <input id="pp-nama" autocomplete="name" class="${inputCls}" placeholder="Nama seperti dalam rekod" value="${esc(opts.nama || '')}">
+                    </label>
+                    <label class="block text-xs font-bold text-slate-700 dark:text-slate-200">Kumpulan / Institusi (pilihan)
+                        <input id="pp-kumpulan" class="${inputCls}" placeholder="cth: PISMP Ambilan Jun / IPG Kampus ..." value="${esc(opts.kumpulan || '')}">
+                    </label>` : ''}
+                    <label class="block text-xs font-bold text-slate-700 dark:text-slate-200">${daftar ? 'Cipta PIN (6 digit)' : 'PIN (6 digit)'}
+                        <input id="pp-pin" type="password" inputmode="numeric" maxlength="6" autocomplete="${daftar ? 'new-password' : 'current-password'}" class="${inputCls}" value="${esc(opts.pin || '')}">
+                    </label>
+                    ${daftar ? `<ul id="pp-pin-rules" class="text-[11px] space-y-0.5 -mt-1 pl-1"></ul>
+                    <label class="block text-xs font-bold text-slate-700 dark:text-slate-200">Sahkan PIN
+                        <input id="pp-pin2" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password" class="${inputCls}" value="${esc(opts.pin2 || '')}">
+                    </label>
+                    <label class="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300 pt-1">
+                        <input id="pp-consent" type="checkbox" class="mt-0.5 w-4 h-4 accent-ipg-navy" ${opts.consent ? 'checked' : ''}>
+                        <span>Saya bersetuju jawapan dan skor ujian saya direkodkan oleh penganjur untuk menilai keberkesanan bengkel. Maklumat dilaporkan secara agregat dan tidak didedahkan kepada pihak lain.</span>
+                    </label>` : ''}
+                    <div class="flex items-center justify-between gap-3 pt-2">
+                        <span class="text-[11px] text-slate-500 dark:text-slate-400">${daftar ? 'Jangan gunakan nombor kad pengenalan atau tarikh lahir.' : 'Terlupa PIN? Hubungi pensyarah.'}</span>
+                        <button id="pp-login-btn" type="submit" class="${btnPrimary}">${daftar ? 'Daftar & Mula' : 'Masuk'}</button>
+                    </div>
+                </form>${localNote()}`);
+            $('pp-tab-masuk').addEventListener('click', () => showLogin({ mode: 'masuk', kod: $('pp-kod').value }));
+            $('pp-tab-daftar').addEventListener('click', () => showLogin({ mode: 'daftar', kod: $('pp-kod').value }));
+            const kodEl = $('pp-kod'), pinEl = $('pp-pin');
+            const paintRules = () => {
+                if (!daftar) return;
+                const kod = kodEl.value.trim().toUpperCase();
+                const k = kodChecks(kod), c = pinChecks(pinEl.value.trim(), kod);
+                $('pp-kod-rules').innerHTML = (opts.listed && kod === opts.kod) ? rule(true, 'Kod daripada senarai pensyarah') : rule(k.len, '6–12 aksara') + rule(k.chars, 'Huruf dan nombor sahaja (tiada ruang atau simbol)') + rule(k.huruf, 'Sekurang-kurangnya 2 huruf') + rule(k.nombor, 'Sekurang-kurangnya 2 nombor');
+                $('pp-pin-rules').innerHTML = rule(c.six, 'Tepat 6 digit nombor') + rule(c.uniq, 'Sekurang-kurangnya 3 digit berbeza') + rule(c.seq, 'Bukan berturutan (cth. 123456)') + rule(c.kod, 'Tidak sama dengan nombor dalam Kod Peserta');
+            };
+            kodEl.addEventListener('input', () => { kodEl.value = kodEl.value.toUpperCase().replace(/\s/g, ''); paintRules(); });
+            pinEl.addEventListener('input', () => { pinEl.value = pinEl.value.replace(/\D/g, ''); paintRules(); });
+            if ($('pp-pin2')) $('pp-pin2').addEventListener('input', () => { $('pp-pin2').value = $('pp-pin2').value.replace(/\D/g, ''); });
+            paintRules();
+            $('pp-login-form').addEventListener('submit', async (e) => {
+                e.preventDefault();
+                if (busy) return;
+                const kod = kodEl.value.trim().toUpperCase();
+                const pin = pinEl.value.trim();
+                const keep = { mode, kod, pin, listed: opts.listed };
+                let payload = { kod, pin };
+                if (daftar) {
+                    const nama = $('pp-nama').value.trim(), kumpulan = $('pp-kumpulan').value.trim(), pin2 = $('pp-pin2').value.trim(), consent = $('pp-consent').checked;
+                    Object.assign(keep, { nama, kumpulan, pin2, consent });
+                    const problem = (opts.listed && kod === opts.kod ? '' : semakKod(kod)) || (nama.length < 3 ? 'Sila isi nama penuh.' : '') || semakPin(pin, kod) || (pin !== pin2 ? 'PIN dan Sahkan PIN tidak sama.' : '') || (!consent ? 'Sila tandakan persetujuan sebelum mendaftar.' : '');
+                    if (problem) return showLogin(Object.assign(keep, { error: problem }));
+                    payload = { kod, pin, nama, kumpulan };
+                } else if (!kod || !/^\d{4,6}$/.test(pin)) {
+                    return showLogin(Object.assign(keep, { error: 'Sila isi Kod Peserta dan PIN 6 digit.' }));
+                }
+                busy = true; $('pp-login-btn').disabled = true; $('pp-login-btn').textContent = 'Menyemak…';
+                try {
+                    const r = await api(daftar ? 'register' : 'login', payload);
+                    busy = false;
+                    if (r.ok) {
+                        session = { kod: r.kod || kod, pin };
+                        store.set(SESSION_KEY, session);
+                        store.set('inklusif_ipg_pp_pernah_v1', true);
+                        applyStatus(r);
+                    } else if (r.code === 'NEED_REGISTER') {
+                        showLogin({ mode: 'daftar', kod, listed: true, error: r.error });
+                    } else {
+                        showLogin(Object.assign(keep, { error: r.error || 'Log masuk gagal.', pin: daftar ? pin : '', pin2: daftar ? keep.pin2 : '' }));
+                    }
+                } catch (err) {
+                    busy = false;
+                    showLogin(Object.assign(keep, { error: 'Tidak dapat menghubungi pelayan. Semak sambungan internet dan cuba lagi.' }));
+                }
+            });
+        }
+
+        function applyStatus(r) {
+            status = { nama: r.nama, kumpulan: r.kumpulan, pre: r.pre || { done: false }, post: r.post || { done: false }, postOpen: !!r.postOpen };
+            renderChrome();
+            refreshPractice();
+            if (!status.pre.done) return showIntro('Pra');
+            closeOverlay();
+        }
+
+        function showIntro(type, error) {
+            const isPre = type === 'Pra';
+            openOverlay(`${brandHead(isPre ? 'Ujian Pra (Wajib)' : 'Ujian Pasca (Wajib)')}
+                ${errBox(error)}
+                <p class="text-sm text-slate-700 dark:text-slate-200">Selamat datang, <strong>${esc(status.nama)}</strong>.</p>
+                <ul class="mt-3 space-y-1.5 text-sm text-slate-600 dark:text-slate-300 list-disc pl-5">
+                    <li>${isPre ? 'Ujian ini mengukur pengetahuan sedia ada anda sebelum bengkel.' : 'Ujian ini mengukur pengetahuan anda selepas bengkel, menggunakan soalan yang sama dengan ujian pra.'}</li>
+                    <li>Terdapat soalan aneka pilihan. Urutan soalan dan pilihan jawapan dikocok.</li>
+                    <li>Ujian hanya boleh dihantar <strong>sekali</strong>. Jawab dengan jujur; jangan merujuk nota.</li>
+                    <li>${isPre ? 'Jawapan betul tidak dipaparkan selepas ujian pra.' : 'Selepas dihantar, anda boleh melihat perbandingan skor dan semakan jawapan beserta rasional.'}</li>
+                    <li>Anggaran masa: 15–20 minit. Jawapan disimpan sementara jika halaman dimuat semula.</li>
+                </ul>
+                <div class="flex flex-wrap items-center justify-between gap-3 mt-6">
+                    <button id="pp-logout" type="button" class="${btnGhost}">${isPre ? 'Log keluar' : 'Kembali ke portal'}</button>
+                    <button id="pp-start" type="button" class="${btnPrimary}">Mula Ujian ${isPre ? 'Pra' : 'Pasca'}</button>
+                </div>${localNote()}`);
+            $('pp-logout').addEventListener('click', () => isPre ? logout() : closeOverlay());
+            $('pp-start').addEventListener('click', () => startTest(type));
+        }
+
+        async function startTest(type) {
+            if (busy) return;
+            busy = true; showLoading('Memuatkan soalan…');
+            try {
+                const r = await api('getTest', { kod: session.kod, pin: session.pin, type, allModulesDone: moduleProgress().all });
+                busy = false;
+                if (!r.ok) {
+                    if (r.code === 'AUTH') return logout(r.error);
+                    if (r.code === 'ALREADY') return refreshStatus();
+                    return type === 'Pra' ? showIntro(type, r.error) : (closeOverlay(), renderChrome());
+                }
+                const draftAll = store.get(DRAFT_KEY) || {};
+                const dk = session.kod + '|' + type;
+                const draft = draftAll[dk];
+                const ids = r.questions.map(q => q.id).join(',');
+                let questions;
+                if (draft && draft.ids === ids && draft.order) {
+                    const byId = {}; r.questions.forEach(q => { byId[q.id] = q; });
+                    questions = draft.order.map(o => ({ id: o.id, q: byId[o.id].q, options: o.opts.map(i => byId[o.id].options[i]) }));
+                } else {
+                    questions = shuffle(r.questions).map(q => { const idx = shuffle([0, 1, 2, 3].slice(0, q.options.length)); return { id: q.id, q: q.q, options: idx.map(i => q.options[i]), _idx: idx }; });
+                    draftAll[dk] = { ids, order: questions.map(q => ({ id: q.id, opts: q._idx })), answers: {}, start: Date.now() };
+                    store.set(DRAFT_KEY, draftAll);
+                }
+                const d = (store.get(DRAFT_KEY) || {})[dk];
+                running = { type, questions, answers: d.answers || {}, start: d.start || Date.now(), dk };
+                renderTest();
+            } catch (err) {
+                busy = false;
+                showIntro(type, 'Tidak dapat memuatkan soalan. Semak sambungan internet dan cuba lagi.');
+            }
+        }
+
+        function saveDraft() {
+            const all = store.get(DRAFT_KEY) || {};
+            if (all[running.dk]) { all[running.dk].answers = running.answers; store.set(DRAFT_KEY, all); }
+        }
+
+        function renderTest(error) {
+            const t = running;
+            const answered = t.questions.filter(q => t.answers[q.id] !== undefined).length;
+            const letters = ['A', 'B', 'C', 'D'];
+            openOverlay(`${brandHead('Ujian ' + t.type)}
+                <div class="sticky top-0 -mx-5 sm:-mx-8 px-5 sm:px-8 py-2 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-700 z-10 flex items-center justify-between gap-3">
+                    <span class="text-xs font-bold text-slate-600 dark:text-slate-300">Dijawab: <span id="pp-count">${answered}</span> / ${t.questions.length}</span>
+                    <div class="flex-1 max-w-xs h-2 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden"><div id="pp-bar" class="h-full bg-ipg-gold transition-all" style="width:${Math.round(answered / t.questions.length * 100)}%"></div></div>
+                </div>
+                ${errBox(error)}
+                <ol class="mt-4 space-y-5">
+                ${t.questions.map((q, n) => `
+                    <li class="pp-q rounded-2xl border border-slate-200 dark:border-slate-700 p-4" data-qid="${q.id}">
+                        <p class="text-sm font-bold text-slate-800 dark:text-slate-100 mb-3"><span class="text-ipg-navy dark:text-ipg-gold">${n + 1}.</span> ${esc(q.q)}</p>
+                        <div class="space-y-2" role="radiogroup">
+                        ${q.options.map((o, i) => `
+                            <label class="flex items-start gap-2.5 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-ipg-gold cursor-pointer text-sm">
+                                <input type="radio" name="pp-q-${q.id}" value="${i}" class="pp-opt mt-0.5 w-4 h-4 accent-ipg-navy" ${t.answers[q.id] === o ? 'checked' : ''}>
+                                <span><strong class="text-slate-500 dark:text-slate-400">${letters[i]}.</strong> ${esc(o)}</span>
+                            </label>`).join('')}
+                        </div>
+                    </li>`).join('')}
+                </ol>
+                <div id="pp-submit-zone" class="mt-6 flex flex-wrap items-center justify-between gap-3">
+                    <span class="text-xs text-slate-500 dark:text-slate-400">Pastikan semua soalan dijawab sebelum menghantar.</span>
+                    <button id="pp-submit" type="button" class="${btnPrimary}" ${answered === t.questions.length ? '' : 'disabled'}>Hantar Jawapan</button>
+                </div>`);
+            $('pp-card').querySelectorAll('.pp-opt').forEach(inp => inp.addEventListener('change', () => {
+                const qid = inp.closest('.pp-q').dataset.qid;
+                const q = t.questions.find(x => String(x.id) === qid);
+                t.answers[q.id] = q.options[Number(inp.value)];
+                saveDraft();
+                const c = t.questions.filter(x => t.answers[x.id] !== undefined).length;
+                $('pp-count').textContent = c;
+                $('pp-bar').style.width = Math.round(c / t.questions.length * 100) + '%';
+                $('pp-submit').disabled = c !== t.questions.length;
+            }));
+            $('pp-submit').addEventListener('click', confirmSubmit);
+        }
+
+        function confirmSubmit() {
+            $('pp-submit-zone').innerHTML = `<div class="w-full p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800">
+                <p class="text-sm font-bold text-amber-900 dark:text-amber-100">Hantar jawapan sekarang?</p>
+                <p class="text-xs text-amber-800 dark:text-amber-200 mt-1">Ujian hanya boleh dihantar sekali dan jawapan tidak boleh diubah selepas ini.</p>
+                <div class="flex gap-2 mt-3 justify-end">
+                    <button id="pp-cancel" type="button" class="${btnGhost}">Semak semula</button>
+                    <button id="pp-confirm" type="button" class="${btnPrimary}">Ya, hantar</button>
+                </div></div>`;
+            $('pp-cancel').addEventListener('click', () => renderTest());
+            $('pp-confirm').addEventListener('click', doSubmit);
+        }
+
+        async function doSubmit() {
+            if (busy) return;
+            busy = true;
+            const t = running;
+            showLoading('Menghantar jawapan…');
+            try {
+                const r = await api('submit', { kod: session.kod, pin: session.pin, type: t.type, answers: t.answers, elapsed: Math.round((Date.now() - t.start) / 1000) });
+                busy = false;
+                if (!r.ok) {
+                    if (r.code === 'AUTH') return logout(r.error);
+                    if (r.code === 'ALREADY') return refreshStatus();
+                    return renderTest(r.error || 'Penghantaran gagal. Cuba lagi.');
+                }
+                const all = store.get(DRAFT_KEY) || {}; delete all[t.dk]; store.set(DRAFT_KEY, all);
+                running = null;
+                const rec = { done: true, skor: r.skor, jumlah: r.jumlah, peratus: r.peratus };
+                if (r.type === 'Pra') status.pre = rec; else status.post = rec;
+                renderChrome();
+                refreshPractice();
+                showResult(r);
+            } catch (err) {
+                busy = false;
+                renderTest('Tidak dapat menghantar jawapan. Jawapan anda masih disimpan; semak sambungan internet dan tekan Hantar semula.');
+            }
+        }
+
+        function showResult(r) {
+            if (r.type === 'Pra') {
+                openOverlay(`${brandHead('Ujian Pra Selesai')}
+                    <div class="text-center py-4">
+                        <div class="text-xs font-bold uppercase tracking-wide text-slate-500">Skor Ujian Pra</div>
+                        <div class="text-5xl font-extrabold text-ipg-navy dark:text-ipg-gold my-2">${r.skor} / ${r.jumlah}</div>
+                        <div class="text-sm text-slate-600 dark:text-slate-300">(${pct(r.peratus)})</div>
+                    </div>
+                    <p class="text-sm text-slate-600 dark:text-slate-300">Terima kasih. Jawapan betul tidak dipaparkan sekarang supaya Ujian Pasca dapat mengukur perkembangan anda dengan adil. Teroka semua modul dan tandakan setiap subhalaman sebagai selesai; Ujian Pasca akan dibuka di akhir bengkel.</p>
+                    <div class="flex justify-end mt-6"><button id="pp-enter" type="button" class="${btnPrimary}">Masuk ke Portal →</button></div>`);
+                $('pp-enter').addEventListener('click', closeOverlay);
+                return;
+            }
+            const pre = r.pre || status.pre || {};
+            const diff = r.skor - (pre.skor || 0);
+            const gain = (pre.jumlah && pre.skor < pre.jumlah) ? (r.skor - pre.skor) / (r.jumlah - pre.skor) : null;
+            openOverlay(`${brandHead('Ujian Pasca Selesai')}
+                <div class="grid grid-cols-3 gap-3 text-center">
+                    <div class="p-3 rounded-2xl bg-slate-100 dark:bg-slate-800"><div class="text-[11px] font-bold uppercase text-slate-500">Pra</div><div class="text-2xl font-extrabold">${pre.skor ?? '–'}/${pre.jumlah ?? r.jumlah}</div></div>
+                    <div class="p-3 rounded-2xl bg-ipg-navy text-white"><div class="text-[11px] font-bold uppercase text-blue-200">Pasca</div><div class="text-2xl font-extrabold text-ipg-gold">${r.skor}/${r.jumlah}</div></div>
+                    <div class="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-900/30"><div class="text-[11px] font-bold uppercase text-emerald-700 dark:text-emerald-300">Perubahan</div><div class="text-2xl font-extrabold text-emerald-700 dark:text-emerald-300">${diff >= 0 ? '+' : ''}${diff}</div></div>
+                </div>
+                ${gain !== null ? `<p class="text-xs text-center text-slate-500 dark:text-slate-400 mt-2">Gain ternormal: ${Math.round(gain * 100)}% daripada ruang peningkatan yang ada.</p>` : ''}
+                <p class="text-sm text-slate-600 dark:text-slate-300 mt-4">Terima kasih kerana melengkapkan kedua-dua ujian. Semakan jawapan beserta rasional dipaparkan di bawah. Kuiz Pengukuhan kini dibuka untuk latihan kendiri.</p>
+                <ol class="mt-4 space-y-3">
+                ${(r.review || []).map((x, i) => `
+                    <li class="p-3.5 rounded-2xl border ${x.tepat ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-900/20' : 'border-rose-200 dark:border-rose-800 bg-rose-50/60 dark:bg-rose-900/20'} text-sm">
+                        <p class="font-bold">${i + 1}. ${esc(x.q)}</p>
+                        <p class="mt-1.5"><span class="font-semibold">${x.tepat ? '✓ Jawapan anda:' : '✗ Jawapan anda:'}</span> ${esc(x.pilihan || '—')}</p>
+                        ${x.tepat ? '' : `<p class="mt-0.5"><span class="font-semibold">Jawapan betul:</span> ${esc(x.betul)}</p>`}
+                        <p class="mt-1 text-xs text-slate-600 dark:text-slate-300">${esc(String(x.rasional || '').replace(/^(Syabas|Cemerlang|Tepat|Betul)!\s*/i, ''))}</p>
+                    </li>`).join('')}
+                </ol>
+                <div class="flex justify-end mt-6"><button id="pp-enter" type="button" class="${btnPrimary}">Kembali ke Portal</button></div>`);
+            $('pp-enter').addEventListener('click', closeOverlay);
+        }
+
+        function showPostSummary() {
+            const pre = status.pre, post = status.post;
+            openOverlay(`${brandHead('Keputusan Ujian Anda')}
+                <div class="grid grid-cols-2 gap-3 text-center">
+                    <div class="p-4 rounded-2xl bg-slate-100 dark:bg-slate-800"><div class="text-[11px] font-bold uppercase text-slate-500">Ujian Pra</div><div class="text-3xl font-extrabold">${pre.skor}/${pre.jumlah}</div><div class="text-xs text-slate-500">${pct(pre.peratus)}</div></div>
+                    <div class="p-4 rounded-2xl bg-ipg-navy text-white"><div class="text-[11px] font-bold uppercase text-blue-200">Ujian Pasca</div><div class="text-3xl font-extrabold text-ipg-gold">${post.skor}/${post.jumlah}</div><div class="text-xs text-blue-200">${pct(post.peratus)}</div></div>
+                </div>
+                <div class="flex justify-between mt-6"><button id="pp-out" type="button" class="${btnGhost}">Log keluar</button><button id="pp-enter" type="button" class="${btnPrimary}">Tutup</button></div>`);
+            $('pp-enter').addEventListener('click', closeOverlay);
+            $('pp-out').addEventListener('click', () => logout());
+        }
+
+        function showPostLocked() {
+            const m = moduleProgress();
+            openOverlay(`${brandHead('Ujian Pasca Belum Dibuka')}
+                <p class="text-sm text-slate-600 dark:text-slate-300">Ujian Pasca wajib dijawab di akhir bengkel. Ia dibuka apabila <strong>semua ${m.total} subhalaman modul</strong> ditandakan selesai, atau apabila pensyarah membukanya.</p>
+                <div class="mt-4"><div class="flex justify-between text-xs font-bold text-slate-600 dark:text-slate-300 mb-1"><span>Modul selesai</span><span>${m.done} / ${m.total}</span></div>
+                <div class="h-2.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden"><div class="h-full bg-ipg-gold" style="width:${m.total ? Math.round(m.done / m.total * 100) : 0}%"></div></div></div>
+                <p class="text-xs text-slate-500 dark:text-slate-400 mt-3">Tanda selesai menggunakan butang "Tandakan Selesai" di bahagian bawah setiap subhalaman.</p>
+                <div class="flex justify-between mt-6"><button id="pp-recheck" type="button" class="${btnGhost}">Semak status semula</button><button id="pp-enter" type="button" class="${btnPrimary}">Tutup</button></div>`);
+            $('pp-enter').addEventListener('click', closeOverlay);
+            $('pp-recheck').addEventListener('click', refreshStatus);
+        }
+
+        function openPost() {
+            if (!status) return;
+            if (status.post.done) return showPostSummary();
+            if (postAvailable()) return showIntro('Pasca');
+            showPostLocked();
+        }
+
+        /* ---------------- Header & banner ---------------- */
+        function renderChrome() {
+            const slot = $('pp-header-slot');
+            const banner = $('pp-banner');
+            if (!slot || !banner) return;
+            if (!status) { slot.innerHTML = ''; banner.classList.add('hidden'); return; }
+            const postDone = status.post.done, avail = postAvailable();
+            const pill = postDone ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800'
+                : avail ? 'bg-ipg-gold text-ipg-navy border-ipg-gold animate-pulse' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 border-slate-200 dark:border-slate-700';
+            slot.innerHTML = `
+                <button id="pp-post-btn" type="button" class="hidden sm:inline-flex whitespace-nowrap items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-extrabold ${pill}" title="Ujian Pasca">
+                    ${postDone ? '✓ Pra & Pasca' : avail ? 'Jawab Ujian Pasca' : '🔒 Ujian Pasca'}
+                </button>
+                <button id="pp-user-btn" type="button" class="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 dark:bg-slate-800 border border-blue-100 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 max-w-[11rem]" title="Log keluar">
+                    <span class="truncate">${esc(status.nama)}</span><span class="text-ipg-red font-bold">⏻</span>
+                </button>`;
+            $('pp-post-btn').addEventListener('click', openPost);
+            $('pp-user-btn').addEventListener('click', () => logout());
+            if (status.pre.done && !postDone) {
+                const m = moduleProgress();
+                banner.innerHTML = `<div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span class="font-semibold text-amber-900 dark:text-amber-100">${avail ? 'Ujian Pasca kini dibuka dan wajib dijawab sebelum bengkel tamat.' : `Ujian Pasca wajib dijawab di akhir bengkel. Modul selesai: ${m.done}/${m.total}.`}</span>
+                    <span class="flex items-center gap-2">
+                        <button id="pp-banner-btn" type="button" class="px-3 py-1 rounded-lg ${avail ? 'bg-ipg-navy text-white' : 'bg-white/70 dark:bg-slate-800 text-slate-700 dark:text-slate-200'} font-bold">${avail ? 'Jawab sekarang' : 'Lihat syarat'}</button>
+                        <button id="pp-banner-out" type="button" class="md:hidden px-2 py-1 rounded-lg text-slate-600 dark:text-slate-300 font-semibold">Log keluar</button>
+                    </span></div>`;
+                banner.classList.remove('hidden');
+                $('pp-banner-btn').addEventListener('click', openPost);
+                $('pp-banner-out').addEventListener('click', () => logout());
+            } else {
+                banner.classList.add('hidden');
+            }
+        }
+
+        function refreshPractice() {
+            const I = window.__inklusif;
+            if (I && I.rerenderQuiz) I.rerenderQuiz();
+        }
+
+        async function refreshStatus() {
+            if (!session) return showLogin();
+            showLoading('Menyemak status…');
+            try {
+                const r = await api('login', { kod: session.kod, pin: session.pin });
+                if (r.ok) return applyStatus(r);
+                logout(r.error);
+            } catch (err) {
+                openOverlay(`${brandHead('Tiada Sambungan')}${errBox('Tidak dapat menghubungi pelayan. Semak sambungan internet.')}
+                    <div class="flex justify-end"><button id="pp-retry" type="button" class="${btnPrimary}">Cuba lagi</button></div>`);
+                $('pp-retry').addEventListener('click', refreshStatus);
+            }
+        }
+
+        function logout(error) {
+            session = null; status = null; running = null;
+            store.del(SESSION_KEY);
+            renderChrome();
+            refreshPractice();
+            showLogin({ error });
+        }
+
+        // Antara muka untuk skrip utama portal
+        window.PrePost = {
+            practiceUnlocked: () => !!(status && status.post && status.post.done),
+            openPost
+        };
+
+        document.addEventListener('DOMContentLoaded', () => {
+            session = store.get(SESSION_KEY);
+            if (session && session.kod && session.pin) refreshStatus(); else showLogin({ mode: store.get('inklusif_ipg_pp_pernah_v1') ? 'masuk' : 'daftar' });
+            // Kemas kini status kunci Ujian Pasca apabila peserta menanda modul selesai
+            let last = '';
+            setInterval(() => {
+                if (!status || !status.pre.done || status.post.done) return;
+                const m = moduleProgress(); const key = m.done + '/' + m.total;
+                if (key !== last) { last = key; renderChrome(); }
+            }, 2000);
+        });
+    })();
     </script>
 </body>
 </html>
