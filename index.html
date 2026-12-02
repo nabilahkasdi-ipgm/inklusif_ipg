@@ -5101,7 +5101,13 @@ Ahli Prasidang: PK1 (Pengerusi), PKPK/PPKILD, Pelaksana RPI,
                 }
                 busy = true; $('pp-login-btn').disabled = true; $('pp-login-btn').textContent = 'Menyemak…';
                 try {
-                    const r = await api(daftar ? 'register' : 'login', payload);
+                    let r = await api(daftar ? 'register' : 'login', payload);
+                    // Serasi dengan Code.gs versi lama (tiada tindakan "register")
+                    if (daftar && !r.ok && /Tindakan tidak dikenali/i.test(r.error || '')) {
+                        r = await api('login', payload);
+                        if (!r.ok && r.code === 'BAD_PIN') r = { ok: false, code: 'TAKEN', error: 'Kod Peserta ini telah digunakan. Sila cipta kod lain, atau pilih "Log Masuk" jika ini kod anda.' };
+                    }
+                    if (!daftar && !r.ok && r.code === 'NEED_NAME') r = { ok: false, code: 'NOT_FOUND', error: 'Kod Peserta tidak dijumpai. Jika ini kali pertama anda, pilih "Daftar".' };
                     busy = false;
                     if (r.ok) {
                         session = { kod: r.kod || kod, pin };
